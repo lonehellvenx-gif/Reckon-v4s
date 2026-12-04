@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       zip_file:
-        description: 'Nama file ZIP di root repo (kosongkan untuk otomatis pilih ZIP proyek terbaru)'
+        description: 'Nama file ZIP di root repo (kosongkan untuk otomatis pilih ZIP terbaru)'
         required: false
         default: ''
 
@@ -17,7 +17,6 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -35,10 +34,6 @@ jobs:
         run: |
           set -euo pipefail
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          if [ ! -d "$SDK_DIR" ]; then
-            echo "ERROR: Direktori Android SDK tidak ditemukan di '$SDK_DIR'."
-            exit 1
-          fi
           echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
           echo ">>> Using pre-installed Android SDK at: $SDK_DIR"
@@ -55,12 +50,11 @@ jobs:
             PKGS=()
             [ -d "$SDK_DIR/platforms/android-34" ] || PKGS+=("platforms;android-34")
             [ -d "$SDK_DIR/build-tools/34.0.0" ] || PKGS+=("build-tools;34.0.0")
-            [ -d "$SDK_DIR/platform-tools" ] || PKGS+=("platform-tools")
             if [ "${#PKGS[@]}" -gt 0 ]; then
               echo ">>> Installing missing SDK packages: ${PKGS[*]}"
               "$SDKMANAGER" --sdk_root="$SDK_DIR" "${PKGS[@]}" || echo "WARNING: sdkmanager install exited non-zero; Gradle akan mengunduh otomatis jika diperlukan."
             else
-              echo ">>> platforms;android-34, build-tools;34.0.0 & platform-tools sudah tersedia."
+              echo ">>> platforms;android-34 & build-tools;34.0.0 sudah tersedia."
             fi
           else
             echo "WARNING: sdkmanager tidak ditemukan, mengandalkan Android SDK bawaan runner."
@@ -70,7 +64,6 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
-          cache-read-only: false
 
       - name: Extract Source ZIP & Prepare Project
         env:
@@ -91,14 +84,9 @@ jobs:
             LATEST_TS=-1
             while IFS= read -r -d '' f; do
               CLEAN="${f#./}"
-              # Abaikan file ZIP yang bukan source proyek Android (tidak memuat settings.gradle.kts)
-              if ! unzip -Z1 "$CLEAN" 2>/dev/null | grep -Eq '(^|/)settings\.gradle\.kts$'; then
-                echo "Skipping non-project ZIP: $CLEAN"
-                continue
-              fi
               TS=$(git log -1 --format="%ct" -- "$CLEAN" 2>/dev/null || echo 0)
               [ -n "$TS" ] || TS=0
-              echo "Found project ZIP: $CLEAN (commit_ts=$TS)"
+              echo "Found ZIP: $CLEAN (commit_ts=$TS)"
               if [ "$TS" -gt "$LATEST_TS" ] || { [ "$TS" -eq "$LATEST_TS" ] && [ "$(printf '%s\n%s\n' "$ZIP_FILE" "$CLEAN" | sort -V | tail -n 1)" = "$CLEAN" ]; }; then
                 LATEST_TS="$TS"
                 ZIP_FILE="$CLEAN"
@@ -108,19 +96,16 @@ jobs:
 
           if [ -n "$ZIP_FILE" ]; then
             echo ">>> Selected ZIP: $ZIP_FILE"
-            unzip -t -q "$ZIP_FILE"
             rm -rf "$GITHUB_WORKSPACE/_build_src"
             mkdir -p "$GITHUB_WORKSPACE/_build_src"
             unzip -o -q "$ZIP_FILE" -d "$GITHUB_WORKSPACE/_build_src"
             BUILD_ROOT="$GITHUB_WORKSPACE/_build_src"
-            echo "SELECTED_SOURCE=$ZIP_FILE" >> "$GITHUB_ENV"
           else
-            echo ">>> No project ZIP in root; building directly from repository."
+            echo ">>> No ZIP in root; building directly from repository."
             BUILD_ROOT="$GITHUB_WORKSPACE"
-            echo "SELECTED_SOURCE=repository-root" >> "$GITHUB_ENV"
           fi
 
-          SETTINGS_PATH=$(find "$BUILD_ROOT" -maxdepth 3 -name "settings.gradle.kts" | head -n 1 || true)
+          SETTINGS_PATH=$(find "$BUILD_ROOT" -name "settings.gradle.kts" | head -n 1)
           if [ -z "$SETTINGS_PATH" ]; then
             echo "ERROR: settings.gradle.kts tidak ditemukan di $BUILD_ROOT"
             exit 1
@@ -129,14 +114,10 @@ jobs:
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
           echo ">>> Resolved PROJECT_DIR: $PROJECT_DIR"
 
-          # Tulis local.properties agar Gradle selalu mengarah ke Android SDK yang terverifikasi
-          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > "$PROJECT_DIR/local.properties"
-
-          BUILD_GRADLE="$PROJECT_DIR/app/build.gradle.kts"
-          APP_VER=$(grep -E 'versionName[[:space:]]*=' "$BUILD_GRADLE" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)
-          APP_CODE=$(grep -E 'versionCode[[:space:]]*=' "$BUILD_GRADLE" | head -n 1 | sed -E 's/[^0-9]*([0-9]+).*/\1/' || true)
+          APP_VER=$(grep -E 'versionName[[:space:]]*=' "$PROJECT_DIR/app/build.gradle.kts" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || echo "1.0.1")
+          APP_CODE=$(grep -E 'versionCode[[:space:]]*=' "$PROJECT_DIR/app/build.gradle.kts" | head -n 1 | sed -E 's/[^0-9]*([0-9]+).*/\1/' || echo "12")
           [ -n "$APP_VER" ] || APP_VER="1.0.1"
-          [ -n "$APP_CODE" ] || APP_CODE="13"
+          [ -n "$APP_CODE" ] || APP_CODE="12"
           echo "APP_VERSION=$APP_VER" >> "$GITHUB_ENV"
           echo "APP_VERSION_CODE=$APP_CODE" >> "$GITHUB_ENV"
           echo ">>> Resolved Version: v${APP_VER} (versionCode=${APP_CODE})"
@@ -151,41 +132,27 @@ jobs:
           KEYSTORE_B64: ${{ secrets.DOMPETKU_KEYSTORE_BASE64 }}
           KS_PASS: ${{ secrets.DOMPETKU_KEYSTORE_PASSWORD }}
           KS_ALIAS: ${{ secrets.DOMPETKU_KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.DOMPETKU_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ -n "$KEYSTORE_B64" ] && [ -n "$KS_PASS" ] && [ -n "$KS_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+          if [ -n "$KEYSTORE_B64" ]; then
             printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > "$RUNNER_TEMP/dompetku.jks"
-            # Validasi keystore, password, dan alias lebih awal (fail-fast) sebelum kompilasi
-            if ! keytool -list -v -keystore "$RUNNER_TEMP/dompetku.jks" -alias "$KS_ALIAS" -storepass "$KS_PASS" >/tmp/keystore_info.txt 2>&1; then
-              echo "ERROR: Keystore tidak valid atau password/alias salah. Periksa 4 GitHub Secrets DOMPETKU_KEYSTORE_*."
-              exit 1
-            fi
             echo "DOMPETKU_KEYSTORE_PATH=$RUNNER_TEMP/dompetku.jks" >> "$GITHUB_ENV"
             echo "BUILD_MODE=release" >> "$GITHUB_ENV"
-            echo "=== Fixed Release Keystore Fingerprint ==="
-            grep -E "SHA1:|SHA256:" /tmp/keystore_info.txt || true
-            rm -f /tmp/keystore_info.txt
-          elif [ -n "$KEYSTORE_B64" ]; then
-            echo "WARNING: DOMPETKU_KEYSTORE_BASE64 terisi tetapi secret password/alias belum lengkap -> fallback ke Debug APK agar build tidak gagal."
-            echo "BUILD_MODE=debug" >> "$GITHUB_ENV"
+            echo "=== Fixed Release Keystore SHA-1 ==="
+            keytool -list -v -keystore "$RUNNER_TEMP/dompetku.jks" -alias "$KS_ALIAS" -storepass "$KS_PASS" | grep -E "SHA1:|SHA256:" || true
           else
             echo "BUILD_MODE=debug" >> "$GITHUB_ENV"
-            echo "INFO: Secret keystore belum diset -> build Debug APK."
+            echo "WARNING: DOMPETKU_KEYSTORE_BASE64 belum diset -> build Debug APK."
           fi
 
       - name: Run Unit Tests
         working-directory: ${{ env.PROJECT_DIR }}
-        env:
-          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8"
         run: |
-          set -euo pipefail
           gradle testDebugUnitTest --no-daemon --stacktrace
 
       - name: Build APK
         working-directory: ${{ env.PROJECT_DIR }}
         env:
-          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8"
           DOMPETKU_KEYSTORE_PASSWORD: ${{ secrets.DOMPETKU_KEYSTORE_PASSWORD }}
           DOMPETKU_KEYSTORE_ALIAS: ${{ secrets.DOMPETKU_KEY_ALIAS }}
           DOMPETKU_KEY_ALIAS: ${{ secrets.DOMPETKU_KEY_ALIAS }}
@@ -195,19 +162,13 @@ jobs:
           OUT_APK="$GITHUB_WORKSPACE/Reckon-v${APP_VERSION}-vc${APP_VERSION_CODE}.apk"
           if [ "$BUILD_MODE" = "release" ]; then
             gradle assembleRelease --no-daemon --stacktrace
-            SRC_APK="app/build/outputs/apk/release/app-release.apk"
+            cp app/build/outputs/apk/release/app-release.apk "$OUT_APK"
           else
             gradle assembleDebug --no-daemon --stacktrace
-            SRC_APK="app/build/outputs/apk/debug/app-debug.apk"
+            cp app/build/outputs/apk/debug/app-debug.apk "$OUT_APK"
           fi
-          if [ ! -f "$SRC_APK" ]; then
-            echo "ERROR: APK hasil build tidak ditemukan di $SRC_APK"
-            find app/build/outputs/apk -type f -name '*.apk' || true
-            exit 1
-          fi
-          cp "$SRC_APK" "$OUT_APK"
 
-      - name: Verify APK Integrity, Size & Summary
+      - name: Verify APK Integrity & Size
         run: |
           set -euo pipefail
           APK_PATH="$GITHUB_WORKSPACE/Reckon-v${APP_VERSION}-vc${APP_VERSION_CODE}.apk"
@@ -215,26 +176,14 @@ jobs:
           unzip -t -q "$APK_PATH"
           SIZE=$(stat -c%s "$APK_PATH")
           MB=$(awk -v s="$SIZE" 'BEGIN {printf "%.2f", s/1048576}')
-          SHA256=$(sha256sum "$APK_PATH" | awk '{print $1}')
           echo "APK valid ($BUILD_MODE): $SIZE bytes ($MB MB) -> $APK_PATH"
-          echo "SHA-256: $SHA256"
           [ "$SIZE" -gt 1048576 ] || { echo "ERROR: APK terlalu kecil ($SIZE bytes)"; exit 1; }
-
-          {
-            echo "### Build Reckon APK Berhasil"
-            echo "- **Sumber:** \`${SELECTED_SOURCE}\`"
-            echo "- **Versi:** \`v${APP_VERSION} (versionCode ${APP_VERSION_CODE})\`"
-            echo "- **Mode:** \`${BUILD_MODE}\`"
-            echo "- **Ukuran APK:** \`${MB} MB\` (${SIZE} bytes)"
-            echo "- **SHA-256:** \`${SHA256}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Test Reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Reckon-Test-Reports-v${{ env.APP_VERSION || 'unknown' }}-vc${{ env.APP_VERSION_CODE || '0' }}
-          retention-days: 14
+          name: Reckon-Test-Reports-v${{ env.APP_VERSION }}-vc${{ env.APP_VERSION_CODE }}
           path: |
             _build_src/**/app/build/reports/tests/**
             app/build/reports/tests/**
@@ -244,5 +193,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Reckon-APK-v${{ env.APP_VERSION }}-vc${{ env.APP_VERSION_CODE }}
-          retention-days: 30
           path: Reckon-v${{ env.APP_VERSION }}-vc${{ env.APP_VERSION_CODE }}.apk
